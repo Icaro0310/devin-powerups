@@ -1835,8 +1835,14 @@ WORKFLOW_KIND_REPOS = {
 _WORKFLOW_RUN_PAGE = 10
 # Conclusions that count toward an err streak or break it; cancelled /
 # skipped / neutral are neither failure nor success for this purpose.
+# ``action_required`` is excluded too: it means "waiting on a human to
+# approve the run" (first-time-contributor / fork-PR gating), not a
+# pipeline result — the runs never executed. Counting it made a cluster
+# of approval-pending external PRs read as a CI error streak, an alert
+# no agent can remediate (run approval needs actions:write, which the
+# PAT lacks). Like cancelled, it neither breaks a streak nor builds one.
 _WORKFLOW_SIG_CONCLUSIONS = {
-    "success", "failure", "timed_out", "startup_failure", "action_required",
+    "success", "failure", "timed_out", "startup_failure",
 }
 
 

@@ -847,6 +847,43 @@ class WorkflowFreshnessTests(unittest.TestCase):
                     es._workflow_freshness(self.OWNERS, 5, now=NOW)}
         self.assertNotIn("release (errors)", rows)
 
+    def test_action_required_is_neither_failure_nor_health(self):
+        # Approval-pending runs (fork-PR gating) never executed — three
+        # of them are maintainer latency, not a CI error streak, and
+        # they cannot break a real streak either.
+        runs = {
+            ("o/repo-a", "release.yml"): [
+                {"createdAt": self._iso(NOW - 600),
+                 "conclusion": "action_required"},
+                {"createdAt": self._iso(NOW - 1200),
+                 "conclusion": "action_required"},
+                {"createdAt": self._iso(NOW - 1800),
+                 "conclusion": "action_required"},
+            ],
+        }
+        with mock.patch.object(es.subprocess, "run",
+                               side_effect=self._gh(runs)):
+            rows = {r.product: r for r in
+                    es._workflow_freshness(self.OWNERS, 5, now=NOW)}
+        self.assertNotIn("release (errors)", rows)
+        # but interleaved failures still streak — action_required just
+        # doesn't vote, like cancelled
+        runs[("o/repo-a", "release.yml")] = [
+            {"createdAt": self._iso(NOW - 600),
+             "conclusion": "action_required"},
+            {"createdAt": self._iso(NOW - 1200),
+             "conclusion": "failure"},
+            {"createdAt": self._iso(NOW - 1800),
+             "conclusion": "failure"},
+            {"createdAt": self._iso(NOW - 2400),
+             "conclusion": "failure"},
+        ]
+        with mock.patch.object(es.subprocess, "run",
+                               side_effect=self._gh(runs)):
+            rows = {r.product: r for r in
+                    es._workflow_freshness(self.OWNERS, 5, now=NOW)}
+        self.assertEqual(rows["release (errors)"].local, "err streak")
+
     def test_newer_success_clears_streak(self):
         runs = {
             ("o/repo-a", "release.yml"): [
