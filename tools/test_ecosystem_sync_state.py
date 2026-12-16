@@ -2,6 +2,7 @@
 sensors, heartbeat-ledger matrix and workflow freshness roll-up."""
 import importlib.util
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -766,8 +767,27 @@ class MatrixToolRowTests(CollectFreshnessTests):
 class WorkflowFreshnessTests(unittest.TestCase):
     OWNERS = {"repo-a": "o", "repo-b": "o"}
 
-    def _gh(self, runs_by_key, default="missing"):
+    def _gh(self, runs_by_key, files_by_repo=None, default="missing"):
         def fake(cmd, **kw):
+            if cmd[1:2] == ["api"]:
+                # gh api repos/{owner}/{repo}/contents/.github/workflows
+                if default is None:
+                    return mock.Mock(returncode=1, stdout="",
+                                     stderr="HTTP 401 auth required")
+                repo = re.match(r"repos/([^/]+/[^/]+)/", cmd[2]).group(1)
+                if files_by_repo is not None:
+                    files = files_by_repo.get(repo)
+                else:
+                    # derive the listing from the runs table keys
+                    files = sorted({wf for (r, wf) in runs_by_key
+                                    if r == repo})
+                if files is None:
+                    return mock.Mock(returncode=1, stdout="",
+                                     stderr="HTTP 404")
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps([{"name": f} for f in files]),
+                    stderr="")
             repo = cmd[cmd.index("--repo") + 1]
             wf = cmd[cmd.index("--workflow") + 1]
             payload = runs_by_key.get((repo, wf), default)
@@ -803,6 +823,25 @@ class WorkflowFreshnessTests(unittest.TestCase):
         for name in ("ai-review-fallback", "pypi-publish", "release"):
             self.assertEqual((rows[name].state, rows[name].local),
                              ("drift", "never"), name)
+
+    def test_release_pattern_covers_pkg_named_callers(self):
+        # Release callers fan out per package (release-qa-pack.yml,
+        # release-memory.yml …). A repo whose ONLY release path is a
+        # <pkg>-named caller must still feed the freshness row.
+        runs = {
+            ("o/repo-b", "release-pkg.yml"): [
+                {"createdAt": self._iso(NOW - 3600),
+                 "conclusion": "success"}],
+        }
+        files = {"o/repo-a": ["release.yml"],
+                 "o/repo-b": ["release-pkg.yml", "ci.yml"]}
+        with mock.patch.object(
+                es.subprocess, "run",
+                side_effect=self._gh(runs, files_by_repo=files)):
+            rows = {r.product: r for r in
+                    es._workflow_freshness(self.OWNERS, 5, now=NOW)}
+        self.assertEqual((rows["release"].state, rows["release"].local),
+                         ("ok", "1h"))
 
     def test_err_streak_row(self):
         runs = {

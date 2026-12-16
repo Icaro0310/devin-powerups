@@ -1818,11 +1818,17 @@ def _tool_is_installed(tool: str, roots: list[Path], evidence: str) -> bool:
 # each repo's review-fallback.yml caller (the vendored per-repo copies
 # were retired 2026-11; their deleted workflow entries keep answering
 # `gh run list` with stale historical runs, which reads as silence).
+# ``re:<pattern>`` — the file spec is a regex over workflow file
+# basenames in ``.github/workflows``; every match is queried. Release
+# callers fan out per package (``release-qa-pack.yml``,
+# ``release-memory.yml``, ``release-bridge.yml``, …) and some repos'
+# only release path is such a caller — a fixed ``release.yml`` filename
+# never sees their runs.
 WORKFLOW_CHECKS = (
     ("review-fallback.yml", 7, "ecosystem", "ai-review-fallback"),
     ("ci.yml", 14, "ecosystem", "ci"),
     ("pypi-publish.yml", 30, "ecosystem", "pypi-publish"),
-    ("release.yml", 30, "ecosystem", "release"),
+    (r"re:^release.*\.ya?ml$", 30, "ecosystem", "release"),
 )
 WORKFLOW_KIND_REPOS = {
     "ecosystem": SILENCE_REPO_HUB,
@@ -1860,64 +1866,89 @@ def _workflow_freshness(owners: dict[str, str], timeout: int,
     """
     now = time.time() if now is None else now
     rows: list[Row] = []
-    for workflow_file, threshold_d, kind, product in WORKFLOW_CHECKS:
+    for file_spec, threshold_d, kind, product in WORKFLOW_CHECKS:
         threshold_h = threshold_d * 24.0
         repo = WORKFLOW_KIND_REPOS.get(kind, SILENCE_REPO_HUB)
+        pattern = (re.compile(file_spec[3:])
+                   if file_spec.startswith("re:") else None)
         newest_completed: tuple[float, str] | None = None
         newest_success: float | None = None
         significant: list[tuple[float, str]] = []
         queried = 0
         window_full = False
         for name, owner in sorted(owners.items()):
-            try:
-                proc = subprocess.run(
-                    ["gh", "run", "list", "--repo", f"{owner}/{name}",
-                     "--workflow", workflow_file,
-                     "--limit", str(_WORKFLOW_RUN_PAGE),
-                     "--json", "createdAt,conclusion"],
-                    capture_output=True, text=True, timeout=timeout + 5)
-            except (OSError, subprocess.TimeoutExpired):
-                continue
-            if proc.returncode != 0:
-                # Absent-workflow errors are definitive answers, not query
-                # failures — gh says either "could not find any workflows
-                # named X" (name lookup) or "HTTP 404: workflow X not
-                # found on the default branch" (file lookup).
-                msg = (proc.stderr or proc.stdout or "").lower()
-                if "could not find" in msg or "not found" in msg \
-                        or "404" in msg:
-                    queried += 1
-                continue
-            queried += 1
-            try:
-                runs = json.loads(proc.stdout)
-            except ValueError:
-                continue
-            if isinstance(runs, list) and len(runs) >= _WORKFLOW_RUN_PAGE:
-                window_full = True
-            for run in runs if isinstance(runs, list) else []:
-                if not isinstance(run, dict):
+            if pattern is None:
+                files = [file_spec]
+            else:
+                try:
+                    listing = _gh_api(owner, name,
+                                      "/contents/.github/workflows",
+                                      timeout)
+                except (RuntimeError, OSError,
+                        subprocess.TimeoutExpired):
                     continue
-                conclusion = str(run.get("conclusion") or "")
-                if not conclusion:  # queued / in_progress — not completed
+                files = [
+                    str(entry.get("name") or "")
+                    for entry in listing if isinstance(entry, dict)
+                    and pattern.match(str(entry.get("name") or ""))
+                ]
+            repo_answered = pattern is not None
+            for workflow_file in files:
+                try:
+                    proc = subprocess.run(
+                        ["gh", "run", "list", "--repo", f"{owner}/{name}",
+                         "--workflow", workflow_file,
+                         "--limit", str(_WORKFLOW_RUN_PAGE),
+                         "--json", "createdAt,conclusion"],
+                        capture_output=True, text=True, timeout=timeout + 5)
+                except (OSError, subprocess.TimeoutExpired):
                     continue
-                ts = _parse_timestamp(run.get("createdAt"))
-                if ts is None:
+                if proc.returncode != 0:
+                    # Absent-workflow errors are definitive answers, not
+                    # query failures — gh says either "could not find any
+                    # workflows named X" (name lookup) or "HTTP 404:
+                    # workflow X not found on the default branch" (file
+                    # lookup).
+                    msg = (proc.stderr or proc.stdout or "").lower()
+                    if "could not find" in msg or "not found" in msg \
+                            or "404" in msg:
+                        repo_answered = True
                     continue
-                if newest_completed is None or ts > newest_completed[0]:
-                    newest_completed = (ts, conclusion)
-                if conclusion == "success" and (
-                        newest_success is None or ts > newest_success):
-                    newest_success = ts
-                if conclusion in _WORKFLOW_SIG_CONCLUSIONS:
-                    significant.append((ts, conclusion))
+                repo_answered = True
+                try:
+                    runs = json.loads(proc.stdout)
+                except ValueError:
+                    continue
+                if isinstance(runs, list) and \
+                        len(runs) >= _WORKFLOW_RUN_PAGE:
+                    window_full = True
+                for run in runs if isinstance(runs, list) else []:
+                    if not isinstance(run, dict):
+                        continue
+                    conclusion = str(run.get("conclusion") or "")
+                    if not conclusion:  # queued / in_progress
+                        continue
+                    ts = _parse_timestamp(run.get("createdAt"))
+                    if ts is None:
+                        continue
+                    if newest_completed is None \
+                            or ts > newest_completed[0]:
+                        newest_completed = (ts, conclusion)
+                    if conclusion == "success" and (
+                            newest_success is None
+                            or ts > newest_success):
+                        newest_success = ts
+                    if conclusion in _WORKFLOW_SIG_CONCLUSIONS:
+                        significant.append((ts, conclusion))
+            if repo_answered:
+                queried += 1
         remote = _fmt_threshold(threshold_h)
         if queried == 0:
             rows.append(Row(product, "freshness", "—", remote,
                             "unavailable", repo,
                             "gh run list failed for all repos"))
             continue
-        note = f"{queried} repo(s) queried for {workflow_file}"
+        note = f"{queried} repo(s) queried for {file_spec}"
         rows.append(_fresh_row(
             product, repo, threshold_h,
             (newest_completed[0] if newest_completed else None, True, note),
